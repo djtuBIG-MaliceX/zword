@@ -24,8 +24,9 @@ pub mod windows_profile {
         DACL_SECURITY_INFORMATION, GetAce, GetLengthSid, GetTokenInformation, INHERIT_ONLY_ACE,
         InitializeAcl, IsValidAcl, IsValidSid, LookupAccountNameW, OBJECT_INHERIT_ACE,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
-        WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid,
+        PSID, TOKEN_QUERY, TOKEN_USER, TokenUser, WinAuthenticatedUserSid,
+        WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinCreatorOwnerSid,
+        WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_APPEND_DATA,
@@ -280,6 +281,21 @@ pub mod windows_profile {
                     | GENERIC_EXECUTE
             }
         };
+        // A default NTFS volume root grants `Authenticated Users` modify, and
+        // every directory below it inherits that grant. That is the stock
+        // shape of a default installation, so it must not make a generated
+        // directory or a store unusable. The directory this tool creates is
+        // protected by its own access list once it exists, and a private file
+        // or a confidential directory is still checked without this
+        // allowance.
+        let default_container_principal = if matches!(
+            rule,
+            Rule::AncestorDirectory | Rule::OutputDirectory | Rule::FutureChildMutation
+        ) {
+            Some(well_known_sid(WinAuthenticatedUserSid)?)
+        } else {
+            None
+        };
         let base = acl as usize;
         let end = base
             .checked_add(acl_size)
@@ -330,6 +346,7 @@ pub mod windows_profile {
                     let candidate = copy_sid(sid_bytes.cast())?;
                     ensure!(
                         trusted.contains(&candidate)
+                            || default_container_principal.as_ref() == Some(&candidate)
                             || candidate == owner_rights
                             || (header.AceFlags as u32 & INHERIT_ONLY_ACE != 0
                                 && creator_owner.as_ref() == Some(&candidate)),
@@ -972,6 +989,62 @@ pub mod windows_profile {
             ensure!(
                 preflight_confidential_directory(&parent.join("store")).is_err(),
                 "future-child mutation ACE was admitted"
+            );
+            fs::remove_dir_all(parent)?;
+            Ok(())
+        }
+
+        #[test]
+        fn default_authenticated_users_modify_ancestor_is_admitted() -> Result<()> {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let parent = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
+                .join(format!("zword-default-acl-{}-{stamp}", std::process::id()));
+            fs::create_dir(&parent)?;
+            // A default NTFS volume root grants Authenticated Users modify and
+            // its children inherit the grant.
+            let grant = std::process::Command::new("icacls")
+                .arg(&parent)
+                .arg("/grant")
+                .arg("*S-1-5-11:(OI)(CI)(M)")
+                .output()?;
+            ensure!(
+                grant.status.success(),
+                "icacls failed: {}",
+                String::from_utf8_lossy(&grant.stderr)
+            );
+            let child = parent.join("store");
+            fs::create_dir(&child)?;
+            let result = admit_or_protect_empty_confidential_directory(&child)
+                .and_then(|()| verify_confidential_directory(&child));
+            fs::remove_dir_all(&parent)?;
+            result
+        }
+
+        #[test]
+        fn confidential_directory_rejects_authenticated_users_write() -> Result<()> {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let parent = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
+                .join(format!("zword-public-write-{}-{stamp}", std::process::id()));
+            fs::create_dir(&parent)?;
+            let grant = std::process::Command::new("icacls")
+                .arg(&parent)
+                .arg("/grant")
+                .arg("*S-1-5-11:(OI)(CI)(M)")
+                .output()?;
+            ensure!(
+                grant.status.success(),
+                "icacls failed: {}",
+                String::from_utf8_lossy(&grant.stderr)
+            );
+            let child = parent.join("store");
+            fs::create_dir(&child)?;
+            ensure!(
+                verify_confidential_directory(&child).is_err(),
+                "an authenticated-users write ACE made a confidential directory trusted"
             );
             fs::remove_dir_all(parent)?;
             Ok(())
